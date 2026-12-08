@@ -1,0 +1,288 @@
+---
+title: "Blog Post 10: Applied Machine Learning"
+subtitle: "Predicting House Prices Using Machine Learning"
+author: "Hanfei She"
+format: html
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction
+
+Accurate house price predictions can help buyers, sellers, and real estate professionals make informed decisions. This project uses the Ames Housing dataset to compare linear regression, random forest, and XGBoost. The goal is to determine whether more flexible machine learning methods improve prediction accuracy and to investigate which housing characteristics matter most.
+
+## Data and study design
+
+The Ames Housing dataset contains 2,930 residential property sales in Ames, Iowa. The outcome is sale price in US dollars. Predictors include property size, quality, location, age, and amenities.
+
+```{r}
+# Install once if necessary:
+# install.packages(c("tidymodels", "tidyverse", "modeldata", "ranger", "xgboost", "knitr", "scales"))
+library(tidymodels)
+library(tidyverse)
+library(modeldata)
+library(knitr)
+
+set.seed(123)
+housing <- modeldata::ames |>
+  select(
+    Sale_Price,
+    Gr_Liv_Area,
+    Overall_Cond,
+    Year_Built,
+    Neighborhood,
+    Lot_Area,
+    Garage_Cars,
+    Total_Bsmt_SF,
+    Full_Bath,
+    Bedroom_AbvGr,
+    Central_Air
+  )
+
+
+housing_split <- initial_split(housing, prop = 0.8, strata = Sale_Price)
+train_data <- training(housing_split)
+test_data <- testing(housing_split)
+set.seed(123)
+folds <- vfold_cv(train_data, v = 5, strata = Sale_Price)
+kable(tibble(Dataset = c("Training", "Testing"),
+             Observations = c(nrow(train_data), nrow(test_data))))
+```
+
+I reserve 20% of observations for final testing and use five-fold cross-validation on the remaining 80% for model selection and tuning. All exploratory plots use training data only.
+
+## Exploratory data analysis
+
+```{r}
+#| fig-cap: "Distribution of training-set house prices."
+ggplot(train_data, aes(Sale_Price)) +
+  geom_histogram(bins = 40, fill = "#527D95", color = "white") +
+  scale_x_continuous(labels = scales::label_dollar()) +
+  labs(title = "Distribution of House Prices", x = "Sale Price", y = "Count") +
+  theme_minimal()
+```
+
+```{r}
+#| fig-cap: "Living area and sale price in the training set."
+ggplot(train_data, aes(Gr_Liv_Area, Sale_Price)) +
+  geom_point(alpha = 0.4, color = "#527D95") +
+  geom_smooth(method = "lm", color = "#C76B50") +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(title = "Living Area and House Prices",
+       x = "Living Area (sq. ft.)", y = "Sale Price") +
+  theme_minimal()
+```
+
+Larger homes generally command higher prices, but size alone cannot explain every difference. Machine learning may capture nonlinear relationships and interactions between property characteristics.
+
+## Preprocessing
+
+Missing numeric values are imputed using medians, categorical variables are encoded as dummy variables, and constant predictors are removed. The recipe is fitted separately inside each cross-validation training fold to prevent leakage.
+
+```{r}
+rec <- recipe(Sale_Price ~ ., data = train_data) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_novel(all_nominal_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors())
+
+metrics <- metric_set(rmse, mae, rsq_trad)
+make_workflow <- function(spec) {
+  workflow() |> add_recipe(rec) |> add_model(spec)
+}
+```
+
+## Model 1: Linear regression benchmark
+
+Linear regression provides a simple and interpretable benchmark against which more complex algorithms can be compared.
+
+```{r}
+lm_wf <- make_workflow(linear_reg() |> set_engine("lm"))
+lm_cv <- fit_resamples(lm_wf, resamples = folds, metrics = metrics)
+```
+
+## Model 2: Random forest
+
+Random forest averages many decision trees to capture nonlinear patterns while reducing the variance of individual trees. I tune the number of candidate predictors per split, number of trees, and minimum node size.
+
+```{r}
+rf_wf <- make_workflow(
+  rand_forest(mtry = tune(), trees = tune(), min_n = tune()) |>
+    set_engine("ranger", num.threads = 2) |> set_mode("regression")
+)
+rf_grid <- expand_grid(mtry = c(3, 5, 8),
+                       trees = c(300, 500), min_n = c(5, 15))
+set.seed(123)
+rf_cv <- tune_grid(rf_wf, resamples = folds, grid = rf_grid,
+                   metrics = metrics)
+rf_best <- select_best(rf_cv, metric = "rmse")
+kable(rf_best)
+```
+
+## Model 3: XGBoost
+
+XGBoost builds trees sequentially to improve predictions. I tune the number of trees, maximum tree depth, and learning rate to balance flexibility and overfitting.
+
+```{r}
+xgb_wf <- make_workflow(
+  boost_tree(trees = tune(), tree_depth = tune(), learn_rate = tune()) |>
+    set_engine("xgboost", nthread = 2) |> set_mode("regression")
+)
+xgb_grid <- expand_grid(trees = c(200, 500),
+                        tree_depth = c(3, 5, 7),
+                        learn_rate = c(0.01, 0.1))
+set.seed(123)
+xgb_cv <- tune_grid(xgb_wf, resamples = folds, grid = xgb_grid,
+                    metrics = metrics)
+xgb_best <- select_best(xgb_cv, metric = "rmse")
+kable(xgb_best)
+```
+
+## Cross-validation and model selection
+
+The preferred model is selected by the lowest mean cross-validation RMSE before accessing the test set. This ensures that test performance does not guide hyperparameter selection.
+
+```{r}
+cv_comparison <- bind_rows(
+  collect_metrics(lm_cv) |> filter(.metric == "rmse") |>
+    mutate(Model = "Linear Regression"),
+  show_best(rf_cv, metric = "rmse", n = 1) |>
+    mutate(Model = "Random Forest"),
+  show_best(xgb_cv, metric = "rmse", n = 1) |>
+    mutate(Model = "XGBoost")
+) |> select(Model, mean, std_err) |> arrange(mean)
+
+selected_model <- cv_comparison$Model[1]
+kable(cv_comparison, digits = 2,
+      caption = "Cross-validation RMSE and standard error")
+
+set.seed(123)
+fits <- list(
+  "Linear Regression" = fit(lm_wf, data = train_data),
+  "Random Forest" = fit(finalize_workflow(rf_wf, rf_best), data = train_data),
+  "XGBoost" = fit(finalize_workflow(xgb_wf, xgb_best), data = train_data)
+)
+chosen_fit <- fits[[selected_model]]
+```
+
+## Out-of-sample performance
+
+RMSE penalizes large errors, MAE measures the average absolute prediction error in dollars, and traditional R-squared measures performance relative to the test-set mean. Lower RMSE and MAE and higher R-squared indicate better predictions.
+
+```{r}
+predictions <- imap_dfr(fits, function(model, name) {
+  predict(model, new_data = test_data) |>
+    bind_cols(test_data |> select(Sale_Price)) |>
+    mutate(Model = name)
+})
+results <- predictions |>
+  group_by(Model) |>
+  metrics(truth = Sale_Price, estimate = .pred)
+
+results_table <- results |>
+  select(Model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate) |>
+  rename(RMSE = rmse, MAE = mae, R2 = rsq_trad) |>
+  arrange(RMSE)
+
+kable(results_table, digits = 3, caption = "Held-out test performance")
+```
+
+```{r}
+#| fig-cap: "Out-of-sample prediction errors by model."
+results |>
+  filter(.metric %in% c("rmse", "mae")) |>
+  mutate(.metric = toupper(.metric)) |>
+  ggplot(aes(Model, .estimate, fill = Model)) +
+  geom_col(show.legend = FALSE) +
+  facet_wrap(~ .metric) +
+  coord_flip() +
+  scale_fill_manual(values = c("Linear Regression" = "#AAB4BE",
+    "Random Forest" = "#527D95", "XGBoost" = "#C76B50")) +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(title = "Out-of-Sample Model Performance",
+       x = NULL, y = "Prediction Error") +
+  theme_minimal()
+```
+
+```{r}
+#| fig-cap: "Actual versus predicted sale prices for the selected model."
+predictions |> filter(Model == selected_model) |>
+  ggplot(aes(Sale_Price, .pred)) +
+  geom_point(alpha = 0.5, color = "#527D95") +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed",
+              color = "#C76B50") +
+  scale_x_continuous(labels = scales::label_dollar()) +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  coord_equal() +
+  labs(title = "Actual vs. Predicted House Prices",
+       subtitle = selected_model, x = "Actual Price", y = "Predicted Price") +
+  theme_minimal()
+```
+
+The diagonal represents perfect predictions. Greater distance from the diagonal indicates larger prediction errors.
+
+## Model interpretability
+
+Permutation feature importance measures how much test RMSE increases when a predictor is randomly shuffled. I repeat each permutation ten times to reduce randomness. This analysis takes place after model selection and does not influence tuning.
+
+```{r}
+set.seed(123)
+base_rmse <- rmse_vec(test_data$Sale_Price,
+                      predict(chosen_fit, new_data = test_data)$.pred)
+importance <- map_dfr(setdiff(names(test_data), "Sale_Price"), function(feature) {
+  changes <- replicate(10, {
+    shuffled <- test_data
+    shuffled[[feature]] <- sample(shuffled[[feature]])
+    rmse_vec(test_data$Sale_Price,
+             predict(chosen_fit, new_data = shuffled)$.pred) - base_rmse
+  })
+  tibble(Feature = feature, Importance = mean(changes))
+}) |> arrange(desc(Importance))
+kable(importance, digits = 2)
+```
+
+```{r}
+#| fig-cap: "Permutation feature importance for the selected model."
+ggplot(importance, aes(reorder(Feature, Importance), Importance)) +
+  geom_col(fill = "#527D95") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(title = "Permutation Feature Importance",
+       subtitle = selected_model, x = NULL, y = "Increase in RMSE") +
+  theme_minimal()
+```
+
+The three highest-ranked predictors are **`r importance$Feature[1]`**, **`r importance$Feature[2]`**, and **`r importance$Feature[3]`**. Shuffling these features produces the largest measured changes in prediction error. These findings describe predictive importance, not causal effects. Correlated predictors may share or distort measured importance.
+
+## Discussion and final model choice
+
+```{r}
+#| include: false
+benchmark <- results_table |> filter(Model == "Linear Regression")
+chosen <- results_table |> filter(Model == selected_model)
+improvement <- 100 * (benchmark$RMSE - chosen$RMSE) / benchmark$RMSE
+```
+
+I would choose **`r selected_model`** because it achieved the lowest mean cross-validation RMSE. On the independent test set, this model achieved an RMSE of `r scales::dollar(chosen$RMSE, accuracy = 1)`, an MAE of `r scales::dollar(chosen$MAE, accuracy = 1)`, and an R-squared of `r round(chosen$R2, 3)`.
+
+Its test RMSE reduction relative to the linear regression benchmark was `r round(improvement, 2)`%. A negative reduction indicates worse performance than the benchmark. The lowest test RMSE belonged to `r results_table$Model[1]`; however, the preferred model was selected using cross-validation rather than the test set.
+
+Accuracy is not the only consideration. Linear regression is easier to explain and maintain, while tree ensembles can capture complex patterns at greater computational cost. Permutation importance provides a consistent way to investigate the selected model.
+
+## Limitations
+
+The data come from a single housing market, so results may not generalize geographically. A random split evaluates prediction on similar properties rather than future market conditions. Future work could use time-based validation, additional economic variables, and independent housing markets. Feature importance does not establish causality.
+
+## Conclusion
+
+This project implements a complete machine learning workflow: a benchmark and two machine learning algorithms, training-only cross-validation and tuning, independent test evaluation, and model interpretation. The results demonstrate how predictive accuracy and interpretability can inform model selection for a practical economic problem.
+
+## References
+
+- De Cock, D. (2011). Ames, Iowa: Alternative to the Boston Housing Data as an End of Semester Regression Project. *Journal of Statistics Education*, 19(3).
+- Kuhn, M., & Silge, J. (2022). *Tidy Modeling with R*. https://www.tmwr.org/
+- Breiman, L. (2001). Random Forests. *Machine Learning*, 45, 5–32.
+- Chen, T., & Guestrin, C. (2016). XGBoost: A Scalable Tree Boosting System. *Proceedings of the 22nd ACM SIGKDD*.
